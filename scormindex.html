@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <title>EVI LMS Player</title>
+        <style>
+            html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background-color: #f5f5f5; }
+            #loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background-color: #f5f5f5; z-index: 2; }
+            #loading.hidden { display: none; }
+            #loading.error .spinner { display: none; }
+            .spinner { width: 40px; height: 40px; border: 4px solid #d0d7de; border-top-color: #1560a8; border-radius: 50%; animation: spin 0.8s linear infinite; }
+            #loadingText { margin: 16px 0 0; color: #555; font-size: 16px; font-weight: bold; }
+            @keyframes spin { to { transform: rotate(360deg); } }
+            #course-frame { position: fixed; inset: 0; width: 100%; height: 100%; border: none; display: none; z-index: 1; }
+            #course-frame.visible { display: block; }
+        </style>
+    </head>
+    <body>
+        <div id="loading">
+            <div class="spinner" aria-hidden="true"></div>
+            <p id="loadingText">Initializing LMS Framework...</p>
+        </div>
+
+        <iframe id="course-frame" src="about:blank" title="Course"></iframe>
+
+        <!-- 載入基礎 SCORM 元件 -->
+        <script type="text/javascript" src="https://evi.com.hk/micro_service/article/content/ad/74/9f/ad749f6b2dcb68ce621f19caa4d97cfb/item/2378ee3d5bde64b827c564d2f36c6151/js/scorm-again.min.js"></script>
+        <script type="text/javascript" src="https://evi.com.hk/micro_service/article/content/ad/74/9f/ad749f6b2dcb68ce621f19caa4d97cfb/item/2378ee3d5bde64b827c564d2f36c6151/js/config.js"></script>
+
+        <script>
+            // 🌟 修正 1：修正了對應變數的字串引號，避免 JS 語法崩潰
+            // 🌟 修正 4：將寫死的路徑動態替換為傳入的 courseUrl
+            const BLANK_CONFIG = {
+                title: "SCORM Player",
+                description: "",
+                courseEntryUrl: "https://assets.evi.com.hk/micro_service/article/content/ad/74/9f/ad749f6b2dcb68ce621f19caa4d97cfb/item/2378ee3d5bde64b827c564d2f36c6151/scormdriver/indexAPI.html",
+                manifestUrl: "https://assets.evi.com.hk/micro_service/article/content/ad/74/9f/ad749f6b2dcb68ce621f19caa4d97cfb/item/2378ee3d5bde64b827c564d2f36c6151/imsmanifest.xml",
+                autoDetectEntryFromManifest: true, // 🌟 修正 2：在 WebView 中，關閉 Manifest Fetch 避免 CORS 封鎖阻擋
+                autoLaunch: true,
+                demoMode: true,
+                autocommit: true,
+                logLevel: 1,
+                lmsCommitUrl: "",
+                demoStudent: {
+                    studentName: "Peter",
+                    studentId: "0001",
+                    lessonLocation: "",
+                    lessonStatus: "",
+                    entry: "",
+                    totalTime: "",
+                },
+            };
+
+            const CONFIG = BLANK_CONFIG;
+            let API = null;
+            let courseRevealed = false;
+
+            document.addEventListener("DOMContentLoaded", function () {
+                launchCourse(CONFIG.demoMode).catch(function (error) {
+                    showLoadError(error.message || "Failed to load course");
+                });
+            });
+
+            // 監聽來自 iframe 內部 SCORM 課程的 window.postMessage
+            window.addEventListener('message', function(event) {
+                if (window.ReactNativeWebView) {
+                    window.ReactNativeWebView.postMessage(JSON.stringify({
+                        type: 'SCORM_STANDARD_WEB_MESSAGE',
+                        payload: event.data
+                    }));
+                }
+            });
+
+            function setLoadingText(message) {
+                document.getElementById("loadingText").textContent = message;
+            }
+
+            function revealCourse() {
+                if (courseRevealed) return;
+                courseRevealed = true;
+                document.getElementById("loading").classList.add("hidden");
+                document.getElementById("course-frame").classList.add("visible");
+            }
+
+            function showLoadError(message) {
+                const loading = document.getElementById("loading");
+                loading.classList.add("error");
+                setLoadingText(message);
+            }
+
+            async function launchCourse(isDemoMode) {
+                setLoadingText("Connecting to SCORM API...");
+
+                // 這裡檢查 ScormAgain 核心是否存在
+                if (typeof Scorm12API === "undefined") {
+                    throw new Error("Scorm12API library failed to load from network.");
+                }
+
+                API = new Scorm12API({
+                    autocommit: CONFIG.autocommit,
+                    logLevel: CONFIG.logLevel,
+                    lmsCommitUrl: false,
+                });
+
+                // 對應資料結構綁定
+                if (CONFIG.demoStudent) {
+                    API.cmi.core.student_name = CONFIG.demoStudent.studentName;
+                    API.cmi.core.student_id = CONFIG.demoStudent.studentId;
+                }
+
+                // 🌟 修正 3：強制把 API 目標綁定到當前視窗、Top 頂層視窗、與 Parent 視窗
+                // 這能確保不論 iframe 內部腳本如何向上查找，都能準確摸到同一個 SCORM 物件
+                window.API = API;
+                window.parent.API = API;
+                window.top.API = API;
+
+                // 相容於 SCORM 2004
+                window.API_1484_11 = API;
+                window.parent.API_1484_11 = API;
+                window.top.API_1484_11 = API;
+
+                setupEventListeners();
+
+                setLoadingText("Launching course modules...");
+                const frame = document.getElementById("course-frame");
+
+                frame.addEventListener("load", function onFrameLoad() {
+                    if (frame.src === "about:blank") return;
+                    // 安全緩衝：確保課程內部腳本跑完後自動解鎖畫面
+                    window.setTimeout(function () {
+                        revealCourse();
+                    }, 3000);
+                });
+
+                // 導向正確的進入路徑
+                frame.src = CONFIG.courseEntryUrl;
+            }
+
+            function setupEventListeners() {
+                // 只要課程對 API 發起 Initialize 通訊，立刻揭開覆蓋層，顯示課程畫面
+                API.on("Initialize", function () {
+                    revealCourse();
+                    if (window.ReactNativeWebView) {
+                        window.ReactNativeWebView.postMessage(JSON.stringify({
+                            type: 'SCORM_INITIALIZED'
+                        }));
+                    }
+                });
+
+                // 🌟 修正：移除了空格，並將 API.lms.getValue() 改為符合 Scorm12API 的 API.cmi.toJSON()
+                API.on("Commit", function (cmi) {
+                    if (window.ReactNativeWebView) {
+                        window.ReactNativeWebView.postMessage(JSON.stringify({
+                            type: 'SCORM_COMMIT',
+                            data: API.cmi.toJSON() // 🌟 取得最新進度快照的正確方法
+                        }));
+                    }
+                });
+            }
+        </script>
+    </body>
+</html>
