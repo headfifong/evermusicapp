@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EVI Version of Course 1: Serve and Return Interactions</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        overflow: hidden;
+        font-family: Arial, sans-serif;
+        background-color: #f5f5f5;
+      }
+
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background-color: #f5f5f5;
+        z-index: 2;
+      }
+
+      #loading.hidden {
+        display: none;
+      }
+
+      #loading.error .spinner {
+        display: none;
+      }
+
+      .spinner {
+        width: 40px;
+        height: 40px;
+        border: 4px solid #d0d7de;
+        border-top-color: #1560a8;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+
+      #loadingText {
+        margin: 16px 0 0;
+        color: #555;
+        font-size: 16px;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      #course-frame {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: none;
+        display: none;
+        z-index: 1;
+      }
+
+      #course-frame.visible {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="loading">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="loadingText">Loading course...</p>
+    </div>
+
+    <iframe id="course-frame" src="about:blank" title="Course"></iframe>
+
+    <script type="text/javascript" src="./js/scorm-again.min.js"></script>
+    <script type="text/javascript" src="./js/config.js"></script>
+
+    <script>
+      const BLANK_CONFIG = {
+        title: "",
+        description: "",
+        courseEntryUrl: "./scormdriver/indexAPI.html",
+        manifestUrl: "./imsmanifest.xml",
+        autoDetectEntryFromManifest: true,
+        autoLaunch: true,
+        autoMinimizePanel: true,
+        demoMode: true,
+        autocommit: true,
+        logLevel: 1,
+        lmsCommitUrl: "",
+        demoStudent: {
+          studentName: "",
+          studentId: "",
+          lessonLocation: "",
+          lessonStatus: "",
+          entry: "",
+          totalTime: "",
+        },
+      };
+
+      function assignDefined(target, source) {
+        if (!source) {
+          return target;
+        }
+
+        Object.keys(source).forEach(function (key) {
+          const value = source[key];
+          if (value === undefined || value === null || value === "") {
+            return;
+          }
+          if (value && typeof value === "object" && !Array.isArray(value)) {
+            target[key] = assignDefined(
+              Object.assign({}, target[key] || {}),
+              value
+            );
+            return;
+          }
+          target[key] = value;
+        });
+
+        return target;
+      }
+
+      function assignConfig(blank, override) {
+        return assignDefined(
+          Object.assign({}, blank, {
+            demoStudent: Object.assign({}, blank.demoStudent),
+          }),
+          override
+        );
+      }
+
+      const CONFIG = assignConfig(
+        BLANK_CONFIG,
+        window.course_config || null
+      );
+
+      let API = null;
+      let scormActive = false;
+      let courseRevealed = false;
+
+      window.API = null;
+
+      document.addEventListener("DOMContentLoaded", function () {
+        if (CONFIG.title) {
+          document.title = CONFIG.title;
+        }
+
+        launchCourse(CONFIG.demoMode).catch(function (error) {
+          showLoadError(error.message || "Failed to load course");
+        });
+      });
+
+      function setLoadingText(message) {
+        document.getElementById("loadingText").textContent = message;
+      }
+
+      function revealCourse() {
+        if (courseRevealed) {
+          return;
+        }
+        courseRevealed = true;
+        document.getElementById("loading").classList.add("hidden");
+        document.getElementById("course-frame").classList.add("visible");
+      }
+
+      function showLoadError(message) {
+        const loading = document.getElementById("loading");
+        loading.classList.add("error");
+        setLoadingText(message);
+      }
+
+      async function resolveCourseEntryUrl() {
+        if (!CONFIG.autoDetectEntryFromManifest) {
+          return CONFIG.courseEntryUrl;
+        }
+
+        try {
+          const response = await fetch(CONFIG.manifestUrl);
+          if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+          }
+
+          const xml = await response.text();
+          const doc = new DOMParser().parseFromString(xml, "application/xml");
+          const resources = doc.getElementsByTagName("resource");
+
+          for (let i = 0; i < resources.length; i++) {
+            const resource = resources[i];
+            const scormType =
+              resource.getAttribute("adlcp:scormtype") ||
+              resource.getAttribute("scormtype");
+            const href = resource.getAttribute("href");
+
+            if (scormType === "sco" && href) {
+              return href.startsWith("./") ? href : "./" + href;
+            }
+          }
+
+          throw new Error("No SCO resource found in manifest");
+        } catch (error) {
+          return CONFIG.courseEntryUrl;
+        }
+      }
+
+      async function launchCourse(isDemoMode) {
+        setLoadingText("Loading course...");
+
+        if (isDemoMode) {
+          API = new Scorm12API({
+            autocommit: CONFIG.autocommit,
+            logLevel: CONFIG.logLevel,
+            lmsCommitUrl: false,
+          });
+
+          applyDemoStudent(API, CONFIG.demoStudent);
+        } else {
+          API = new Scorm12API({
+            autocommit: CONFIG.autocommit,
+            logLevel: CONFIG.logLevel,
+            lmsCommitUrl: CONFIG.lmsCommitUrl,
+          });
+        }
+
+        window.API = API;
+        setupEventListeners();
+
+        const entryUrl = await resolveCourseEntryUrl();
+        const frame = document.getElementById("course-frame");
+
+        frame.addEventListener("load", function onFrameLoad() {
+          if (frame.src === "about:blank") {
+            return;
+          }
+          window.setTimeout(function () {
+            revealCourse();
+          }, 8000);
+        });
+
+        frame.src = entryUrl;
+      }
+
+      function applyDemoStudent(api, student) {
+        const coreMap = {
+          studentName: "student_name",
+          studentId: "student_id",
+          lessonLocation: "lesson_location",
+          lessonStatus: "lesson_status",
+          entry: "entry",
+          totalTime: "total_time",
+        };
+
+        Object.keys(coreMap).forEach(function (key) {
+          const value = student[key];
+          if (value === undefined || value === null || value === "") {
+            return;
+          }
+          api.cmi.core[coreMap[key]] = value;
+        });
+      }
+
+      function setupEventListeners() {
+        API.on("Initialize", function () {
+          scormActive = true;
+          revealCourse();
+        });
+
+        API.on("Terminate", function () {
+          scormActive = false;
+        });
+      }
+    </script>
+  </body>
+</html>
